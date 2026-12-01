@@ -1,8 +1,12 @@
+# Builds an x86_64 RPM of each new upstream Steam ROM Manager release, tests it on Fedora 45,
+# and publishes it as a release in this fork. A homelab job copies new RPMs into Gitea.
 name: Build RPM for new upstream release
 
 on:
+  # Check upstream once a day at 06:17 UTC.
   schedule:
-    - cron: '17 6 * * *'   # once a day, 06:17 UTC
+    - cron: '17 6 * * *'
+  # Allow manual runs from the Actions tab.
   workflow_dispatch:
     inputs:
       tag:
@@ -14,18 +18,27 @@ on:
         type: boolean
         default: false
 
+# By default jobs may only read this repository; only the publish job gets write access.
 permissions:
-  contents: write
+  contents: read
+
+# Run one copy at a time, so a scheduled run and a manual run never publish together.
+concurrency:
+  group: upstream-rpm
+  cancel-in-progress: false
 
 env:
+  # The upstream project this fork packages.
   UPSTREAM: SteamGridDB/steam-rom-manager
 
 jobs:
+  # Decide whether there is anything to build.
   check:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.check.outputs.tag }}
     steps:
+      # Find upstream's latest release tag and skip if this fork already has a release for it.
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,26 +53,30 @@ jobs:
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
 
+  # Build the RPM from upstream's source. This runs third-party code, so it has read-only access.
   build:
     needs: check
     if: needs.check.outputs.tag != ''
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ needs.check.outputs.tag }}
     steps:
+      # Download upstream's source at the release tag; don't store a token, since the build runs third-party code.
       - name: Checkout upstream release
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ needs.check.outputs.tag }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      # Install Node.js, which the project's build tools need.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
 
+      # electron-builder needs the rpm tools to create an RPM.
       - name: Ensure rpmbuild is available
         run: command -v rpmbuild || (sudo apt-get update && sudo apt-get install -y rpm)
 
+      # Upstream has no RPM settings: add Fedora package dependencies and standard RPM build options.
       - name: Add RPM config to package.json
         run: |
           node -e '
@@ -74,34 +91,94 @@ jobs:
             console.log(JSON.stringify(p.build.rpm, null, 2));
           '
 
-      - name: Install dependencies (yarn 1, as upstream CI does)
+      # Install the project's dependencies exactly as pinned in its lock file (upstream uses yarn 1).
+      - name: Install dependencies
         run: |
           npm install -g yarn@1.22
           yarn install --frozen-lockfile
 
-      - name: Compile app (TypeScript + webpack)
+      # Compile the app (TypeScript + webpack), as upstream's own build does before packaging.
+      - name: Compile app
         run: yarn run build:dist
 
-      - name: Build RPMs (x86_64 + aarch64)
-        run: npx electron-builder --linux rpm --x64 --arm64 --publish never
-
-      - name: List RPMs
-        run: ls -la release/*.rpm
-
-      - name: Upload RPMs as workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: steam-rom-manager-rpms-${{ needs.check.outputs.tag }}
-          path: release/*.rpm
-
-      - name: Publish release in this fork
+      # Build the x86_64 RPM; BUILD_NUMBER is electron-builder's documented source for the RPM release number.
+      - name: Build RPM
         env:
-          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: npx electron-builder --linux rpm --x64 --publish never
+
+      # Rename to the standard name-version-release.arch.rpm, read from the RPM itself.
+      - name: Rename RPM
+        run: |
+          for f in release/*.rpm; do
+            mv -v "$f" "release/$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' "$f")"
+          done
+
+      # Hand the RPM to the test and publish jobs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm
+          path: release/*.rpm
+          if-no-files-found: error
+
+  # Install the RPM on a clean Fedora 45, the way a real machine would.
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      # Get the RPM built by the build job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Install it with dnf; this fails if a declared dependency can't be satisfied on Fedora 45.
+      - name: Install RPM
+        run: dnf -y install ./rpm/*.rpm
+
+      # List any shared libraries the installed app needs but the RPM's dependencies didn't bring in (warning only).
+      - name: Check for missing libraries
+        run: |
+          name=$(rpm -qp --qf '%{NAME}' rpm/*.rpm)
+          missing=$(rpm -ql "$name" | grep '^/opt/' | xargs -d '\n' ldd 2>/dev/null | grep 'not found' | sort -u || true)
+          if [ -n "$missing" ]; then
+            echo "::warning::Libraries missing on a minimal Fedora 45 after installing $name:"
+            echo "$missing"
+          else
+            echo "All libraries found."
+          fi
+
+  # Publish the tested RPM. Runs no third-party code, so it's the only job with write access.
+  publish:
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Get the tested RPM.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm
+          path: rpm
+
+      # Create this fork's release for the tag, or on a forced rebuild add the new RPM first, then remove older RPMs,
+      # so the release is never left without an RPM.
+      - name: Publish release in this fork
         run: |
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+            new_names=$(cd rpm && ls *.rpm)
+            for old in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name | select(endswith(".rpm"))'); do
+              if ! printf '%s\n' $new_names | grep -qxF "$old"; then
+                gh release delete-asset "$TAG" "$old" -R "$GITHUB_REPOSITORY" --yes
+              fi
+            done
           else
-            gh release create "$TAG" release/*.rpm -R "$GITHUB_REPOSITORY" \
+            gh release create "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" \
               --title "Steam ROM Manager $TAG (RPM)" \
               --notes "RPM build of upstream release https://github.com/$UPSTREAM/releases/tag/$TAG"
           fi
