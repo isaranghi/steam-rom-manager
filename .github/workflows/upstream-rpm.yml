@@ -1,0 +1,107 @@
+name: Build RPM for new upstream release
+
+on:
+  schedule:
+    - cron: '17 6 * * *'   # once a day, 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (e.g. v2.6.3). Empty = latest upstream release.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this fork already has a release for the tag'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: SteamGridDB/steam-rom-manager
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          tag="${INPUT_TAG:-$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)}"
+          echo "Upstream tag: $tag"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists in $GITHUB_REPOSITORY - nothing to do."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Checkout upstream release
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Ensure rpmbuild is available
+        run: command -v rpmbuild || (sudo apt-get update && sudo apt-get install -y rpm)
+
+      - name: Add RPM config to package.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            p.build.rpm = {
+              depends: ["gtk3", "libnotify", "nss", "libXScrnSaver", "(libXtst or libXtst6)",
+                        "xdg-utils", "at-spi2-core", "(libuuid or libuuid1)"],
+              fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-digest=sha256"]
+            };
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2));
+            console.log(JSON.stringify(p.build.rpm, null, 2));
+          '
+
+      - name: Install dependencies (yarn 1, as upstream CI does)
+        run: |
+          npm install -g yarn@1.22
+          yarn install --frozen-lockfile
+
+      - name: Compile app (TypeScript + webpack)
+        run: yarn run build:dist
+
+      - name: Build RPMs (x86_64 + aarch64)
+        run: npx electron-builder --linux rpm --x64 --arm64 --publish never
+
+      - name: List RPMs
+        run: ls -la release/*.rpm
+
+      - name: Upload RPMs as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: steam-rom-manager-rpms-${{ needs.check.outputs.tag }}
+          path: release/*.rpm
+
+      - name: Publish release in this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release/*.rpm -R "$GITHUB_REPOSITORY" \
+              --title "Steam ROM Manager $TAG (RPM)" \
+              --notes "RPM build of upstream release https://github.com/$UPSTREAM/releases/tag/$TAG"
+          fi
