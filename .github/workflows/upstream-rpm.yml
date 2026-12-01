@@ -76,7 +76,8 @@ jobs:
       - name: Ensure rpmbuild is available
         run: command -v rpmbuild || (sudo apt-get update && sudo apt-get install -y rpm)
 
-      # Upstream has no RPM settings: add Fedora package dependencies and standard RPM build options.
+      # Upstream has no RPM settings: add Fedora package dependencies, standard RPM build options,
+      # and the app's own LICENSE file next to the program (its license requires it when we redistribute).
       - name: Add RPM config to package.json
         run: |
           node -e '
@@ -87,8 +88,9 @@ jobs:
                         "xdg-utils", "at-spi2-core", "(libuuid or libuuid1)"],
               fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-digest=sha256"]
             };
+            p.build.extraFiles = [...(p.build.extraFiles || []), { from: "LICENSE", to: "LICENSE" }];
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2));
-            console.log(JSON.stringify(p.build.rpm, null, 2));
+            console.log(JSON.stringify({ rpm: p.build.rpm, extraFiles: p.build.extraFiles }, null, 2));
           '
 
       # Install the project's dependencies exactly as pinned in its lock file (upstream uses yarn 1).
@@ -137,6 +139,10 @@ jobs:
       - name: Install RPM
         run: dnf -y install ./rpm/*.rpm
 
+      # Make sure the app's license file is in the package, since we redistribute it.
+      - name: Check license file is included
+        run: rpm -qlp rpm/*.rpm | grep -E '^/opt/[^/]+/LICENSE$'
+
       # List any shared libraries the installed app needs but the RPM's dependencies didn't bring in (warning only).
       - name: Check for missing libraries
         run: |
@@ -165,12 +171,16 @@ jobs:
           name: rpm
           path: rpm
 
-      # Create this fork's release for the tag, or on a forced rebuild add the new RPM first, then remove older RPMs,
-      # so the release is never left without an RPM.
+      # Create this fork's release for the tag (notes link the exact upstream source and build script), or on a
+      # forced rebuild add the new RPM first, then remove older RPMs, so the release is never left without an RPM.
       - name: Publish release in this fork
         run: |
+          notes=$(printf 'Built from upstream source: %s\nBuild script: %s\n' \
+            "https://github.com/$UPSTREAM/tree/$TAG" \
+            "https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/upstream-rpm.yml")
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$notes"
             new_names=$(cd rpm && ls *.rpm)
             for old in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name | select(endswith(".rpm"))'); do
               if ! printf '%s\n' $new_names | grep -qxF "$old"; then
@@ -180,5 +190,5 @@ jobs:
           else
             gh release create "$TAG" rpm/*.rpm -R "$GITHUB_REPOSITORY" \
               --title "Steam ROM Manager $TAG (RPM)" \
-              --notes "RPM build of upstream release https://github.com/$UPSTREAM/releases/tag/$TAG"
+              --notes "$notes"
           fi
