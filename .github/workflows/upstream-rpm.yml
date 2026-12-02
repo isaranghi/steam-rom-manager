@@ -95,6 +95,8 @@ jobs:
               rm -f '/etc/apparmor.d/${executable}'
           fi
           EOF
+          # rpm 6 on the runner builds the v6 package format, which has no 32-bit size field, and Gitea's
+          # RPM registry reads only that field, so dnf would show the package as 0 B. Build v4, as Fedora does.
           node -e '
             const fs = require("fs");
             const { RUNNER_TEMP, APP_DIR } = process.env;
@@ -103,8 +105,8 @@ jobs:
               depends: ["gtk3", "libnotify", "nss", "libXScrnSaver", "(libXtst or libXtst6)",
                         "xdg-utils", "at-spi2-core", "(libuuid or libuuid1)"],
               afterRemove: `${RUNNER_TEMP}/after-remove.sh`,
-              fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-digest=sha256",
-                    `--directories=${APP_DIR}`]
+              fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-rpmbuild-define=_rpmformat 4",
+                    "--rpm-digest=sha256", `--directories=${APP_DIR}`]
             };
             p.build.extraFiles = [...(p.build.extraFiles || []), { from: "LICENSE", to: "LICENSE" }];
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2));
@@ -176,6 +178,13 @@ jobs:
       # Make sure the app's license file is in the package, since we redistribute it.
       - name: Check license file is included
         run: rpm -qlp rpm/*.rpm | grep -E '^/opt/[^/]+/LICENSE$'
+
+      # The package must record its installed size in the 32-bit field, which Gitea's registry reads.
+      - name: Check installed size is recorded
+        run: |
+          size=$(rpm -qp --qf '%{SIZE}' rpm/*.rpm)
+          echo "SIZE=$size"
+          case "$size" in ''|'(none)'|0) echo "::error::Installed size is missing; dnf would show 0 B"; exit 1;; esac
 
       # List any shared libraries the installed app needs but the RPM's dependencies didn't bring in (warning only).
       - name: Check for missing libraries
