@@ -117,6 +117,14 @@ jobs:
           npm install -g yarn@1.22
           yarn install --frozen-lockfile
 
+      # electron-builder's after-install script (before 26.8) tests for update-alternatives with
+      # `2>/dev/null >&1`, which prints "update-alternatives is ..." during install. Silence it the way
+      # newer versions do. Once upstream pins a fixed version there is nothing to replace.
+      - name: Fix noisy after-install script
+        run: |
+          find node_modules -path '*/app-builder-lib/templates/linux/after-install.tpl' -print \
+            -exec sed -i 's|type update-alternatives 2>/dev/null >&1|type update-alternatives >/dev/null 2>\&1|' {} +
+
       # Compile the app (TypeScript + webpack), as upstream's own build does before packaging.
       - name: Compile app
         run: yarn run build:dist
@@ -152,6 +160,14 @@ jobs:
         with:
           name: rpm
           path: rpm
+
+      # The install scripts must not send command lookups to the terminal (`>&1` instead of `>/dev/null`).
+      - name: Check install scripts are quiet
+        run: |
+          rpm -qp --scripts rpm/*.rpm
+          if rpm -qp --scripts rpm/*.rpm | grep -F '2>/dev/null >&1'; then
+            echo "::error::An install script prints to the terminal (2>/dev/null >&1)"; exit 1
+          fi
 
       # Install it with dnf; this fails if a declared dependency can't be satisfied on Fedora 45.
       - name: Install RPM
