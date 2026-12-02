@@ -30,6 +30,9 @@ concurrency:
 env:
   # The upstream project this fork packages.
   UPSTREAM: SteamGridDB/steam-rom-manager
+  # Where electron-builder installs the app, and the command it puts on the PATH.
+  APP_DIR: /opt/Steam ROM Manager
+  APP_CMD: steam-rom-manager
 
 jobs:
   # Decide whether there is anything to build.
@@ -78,15 +81,30 @@ jobs:
 
       # Upstream has no RPM settings: add Fedora package dependencies, standard RPM build options,
       # and the app's own LICENSE file next to the program (its license requires it when we redistribute).
+      # The package owns its folder under /opt, so removing it doesn't leave empty folders behind.
       - name: Add RPM config to package.json
         run: |
+          # electron-builder's own after-remove script (in the version upstream pins) unregisters the wrong
+          # path, so removal leaves a dangling command behind. Ours uses the registered path and only cleans
+          # up when the package is removed: $1 is the number of copies left, 0 = removal, 1 or more = upgrade.
+          # electron-builder fills in ${executable} and ${sanitizedProductName}.
+          cat > "$RUNNER_TEMP/after-remove.sh" <<'EOF'
+          #!/bin/bash
+          if [ "$1" -eq 0 ]; then
+              update-alternatives --remove '${executable}' '/opt/${sanitizedProductName}/${executable}' || true
+              rm -f '/etc/apparmor.d/${executable}'
+          fi
+          EOF
           node -e '
             const fs = require("fs");
+            const { RUNNER_TEMP, APP_DIR } = process.env;
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
             p.build.rpm = {
               depends: ["gtk3", "libnotify", "nss", "libXScrnSaver", "(libXtst or libXtst6)",
                         "xdg-utils", "at-spi2-core", "(libuuid or libuuid1)"],
-              fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-digest=sha256"]
+              afterRemove: `${RUNNER_TEMP}/after-remove.sh`,
+              fpm: ["--rpm-rpmbuild-define=_build_id_links none", "--rpm-digest=sha256",
+                    `--directories=${APP_DIR}`]
             };
             p.build.extraFiles = [...(p.build.extraFiles || []), { from: "LICENSE", to: "LICENSE" }];
             fs.writeFileSync("package.json", JSON.stringify(p, null, 2));
@@ -154,6 +172,27 @@ jobs:
           else
             echo "All libraries found."
           fi
+
+      # Reinstalling runs the install scripts in the same order as an upgrade (the new version's set-up,
+      # then the old version's after-remove), so the command must still be there afterwards.
+      - name: Check command survives upgrade
+        run: |
+          test -x "/usr/bin/$APP_CMD"
+          dnf -y reinstall ./rpm/*.rpm
+          test -x "/usr/bin/$APP_CMD"
+
+      # Removing the package must leave nothing behind: no command, no registered alternative, no empty folders.
+      - name: Check removal is clean
+        run: |
+          dnf -y remove "$(rpm -qp --qf '%{NAME}' rpm/*.rpm)"
+          fail=0
+          for p in "/usr/bin/$APP_CMD" "/etc/alternatives/$APP_CMD" "$APP_DIR"; do
+            if [ -e "$p" ] || [ -L "$p" ]; then echo "::error::Left behind after removal: $p"; fail=1; fi
+          done
+          if alternatives --display "$APP_CMD" >/dev/null 2>&1; then
+            echo "::error::Alternative $APP_CMD is still registered after removal"; fail=1
+          fi
+          exit $fail
 
   # Publish the tested RPM. Runs no third-party code, so it's the only job with write access.
   publish:
